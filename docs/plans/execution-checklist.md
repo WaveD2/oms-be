@@ -52,21 +52,21 @@
 ## PHASE 2 — Seed Data & Master Data APIs
 
 ### 2.1 Seed Script
-- [ ] **[P2-01]** Viết `prisma/seed.ts`. Dữ liệu mẫu bắt buộc:
+- [x] **[P2-01]** Viết `prisma/seed.ts`. Dữ liệu mẫu bắt buộc:
   - Ít nhất 5 `Ingredient` (VD: Thịt bò `5000g`, Bánh mì `100pcs`, Rau xà lách `2000g`, Tương ớt `1000ml`, Phô mai `3000g`).
   - Ít nhất 3 `Dish` (VD: Burger Bò, Salad Bò, Burger Phô mai).
   - `Recipe` đầy đủ cho từng Dish — tất cả `quantity_required` theo Base Unit (gram/ml/pcs).
-- [ ] **[P2-02]** Seed script phải dùng `upsert` (không phải `create`) để idempotent — chạy nhiều lần không lỗi duplicate.
-- [ ] **[P2-03]** Cấu hình `package.json` → `"prisma": { "seed": "ts-node prisma/seed.ts" }`. Chạy `npx prisma db seed` thành công.
+- [x] **[P2-02]** Seed script phải dùng `upsert` (không phải `create`) để idempotent — chạy nhiều lần không lỗi duplicate.
+- [x] **[P2-03]** Cấu hình `package.json` → `"prisma": { "seed": "ts-node prisma/seed.ts" }`. Chạy `npx prisma db seed` thành công.
 
 > **AC P2-01→03:** Chạy seed 2 lần liên tiếp không lỗi. DB có đủ dữ liệu. Không có giá trị kg/liter trong cột `unit`.
 
 ---
 
 ### 2.2 Module Ingredients
-- [ ] **[P2-04]** Tạo `IngredientsModule`, `IngredientsController`, `IngredientsService`, `IngredientsRepository`.
-- [ ] **[P2-05]** Viết DTO `GetIngredientsQueryDto`: validate `page` (Int, min 1), `limit` (Int, min 1, max 100), `search` (String optional), `sortBy` (`name` | `stock_quantity`), `sortOrder` (`asc` | `desc`).
-- [ ] **[P2-06]** Implement `GET /api/v1/ingredients`:
+- [x] **[P2-04]** Tạo `IngredientsModule`, `IngredientsController`, `IngredientsService`, `IngredientsRepository`.
+- [x] **[P2-05]** Viết DTO `GetIngredientsQueryDto`: validate `page` (Int, min 1), `limit` (Int, min 1, max 100), `search` (String optional), `sortBy` (`name` | `stock_quantity`), `sortOrder` (`asc` | `desc`).
+- [x] **[P2-06]** Implement `GET /api/v1/ingredients`:
   - Áp dụng filter `deleted_at IS NULL`.
   - Hỗ trợ pagination offset-based.
   - Hỗ trợ `search` theo `name` (case-insensitive `ilike`).
@@ -77,16 +77,16 @@
 ---
 
 ### 2.3 Module Dishes
-- [ ] **[P2-07]** Tạo `DishesModule`, `DishesController`, `DishesService`, `DishesRepository`.
-- [ ] **[P2-08]** Implement `GET /api/v1/dishes`:
+- [x] **[P2-07]** Tạo `DishesModule`, `DishesController`, `DishesService`, `DishesRepository`.
+- [x] **[P2-08]** Implement `GET /api/v1/dishes`:
   - Dùng Prisma `include: { recipes: { include: { ingredient: true } } }` — 1 query duy nhất.
   - Filter `deleted_at IS NULL` cho cả `Dish` và `Ingredient` trong include.
   - Hỗ trợ pagination, search, sort tương tự Ingredients.
-- [ ] **[P2-09]** Implement `DELETE /api/v1/dishes/:id` (Soft Delete):
+- [x] **[P2-09]** Implement `DELETE /api/v1/dishes/:id` (Soft Delete):
   - Kiểm tra Dish tồn tại, chưa bị xóa.
   - Set `deleted_at = NOW()`.
   - Response: `{ success: true, data: null }` với HTTP `200`.
-- [ ] **[P2-10]** Implement `DELETE /api/v1/ingredients/:id` (Soft Delete với Integrity Check):
+- [x] **[P2-10]** Implement `DELETE /api/v1/ingredients/:id` (Soft Delete với Integrity Check):
   - Kiểm tra Ingredient tồn tại, chưa bị xóa.
   - **Bắt buộc:** Kiểm tra xem Ingredient có đang được tham chiếu bởi bất kỳ `Recipe` nào không (join với Dish chưa bị xóa).
   - Nếu có → trả về `409 Conflict` với `error.code: "INGREDIENT_IN_USE"`, `details: [{ dish_id, dish_name }]`.
@@ -267,7 +267,7 @@
 | Phase | Tổng Tasks | Hoàn thành | Tỷ lệ |
 |---|---|---|---|
 | Phase 1 — Infrastructure & DB | 14 | 14 | 100% |
-| Phase 2 — Seed & Master APIs | 10 | 0 | 0% |
+| Phase 2 — Seed & Master APIs | 10 | 10 | 100% |
 | Phase 3 — Core Order Engine | 8 | 0 | 0% |
 | Phase 3.5 — API Contract | 18 | 0 | 0% |
 | Phase 4 — Testing & QA | 12 | 0 | 0% |

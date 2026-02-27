@@ -34,6 +34,7 @@ model Ingredient {
 
   recipes       Recipe[]
 
+  @@unique([name, unit])
   @@index([deletedAt])
   @@map("ingredients")
 }
@@ -52,6 +53,7 @@ model Dish {
   recipes    Recipe[]
   orderItems OrderItem[]
 
+  @@unique([name])
   @@index([deletedAt])
   @@map("dishes")
 }
@@ -69,6 +71,7 @@ model Recipe {
   dish       Dish       @relation(fields: [dishId], references: [id])
   ingredient Ingredient @relation(fields: [ingredientId], references: [id])
 
+  @@unique([dishId, ingredientId])
   @@index([dishId])
   @@index([ingredientId])
   @@map("recipes")

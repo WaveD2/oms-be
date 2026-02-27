@@ -23,7 +23,7 @@ export function loadAppConfig(): AppConfig {
   }
 
   return {
-    port: parseInt(process.env.PORT || '3000', 10),
+    port: parseInt(process.env.PORT || '3008', 10),
     nodeEnv: process.env.NODE_ENV || 'development',
     databaseUrl: process.env.DATABASE_URL!,
     redis: {

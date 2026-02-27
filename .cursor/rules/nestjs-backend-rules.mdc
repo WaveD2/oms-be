@@ -272,3 +272,508 @@ it('should correctly handle concurrent orders under stock limit', async () => {
 - **One export per file.**
 - Use early returns and guard clauses to avoid deep `if/else` nesting.
 - Use `async/await` exclusively — never mix `.then()/.catch()` in service layer code.
+
+---
+
+## 13. API Response Structure (FE Contract)
+
+> Every endpoint MUST return data wrapped in a **unified envelope**. The FE must never guess the shape of a success or error response.
+
+### 13.1 Response Interfaces
+
+```typescript
+// src/core/response/api-response.interface.ts
+
+export interface ApiSuccessResponse<T> {
+  success: true;
+  statusCode: number;     // mirrors HTTP status (200, 201, …)
+  message: string;        // human-readable, e.g. "Order created successfully"
+  data: T;                // typed DTO — NEVER expose raw Prisma model
+  meta?: PaginationMeta;  // only present on paginated list endpoints
+}
+
+export interface PaginationMeta {
+  total: number;
+  page: number;           // 1-indexed
+  limit: number;
+  totalPages: number;
+  hasNextPage: boolean;
+  hasPreviousPage: boolean;
+}
+
+export interface ApiErrorResponse {
+  success: false;
+  statusCode: number;
+  error: string;          // HTTP error name, e.g. "Bad Request"
+  message: string;
+  details?: unknown;      // structured details (e.g. missing ingredients list)
+  timestamp: string;      // ISO 8601
+  path: string;           // e.g. "/api/v1/orders"
+}
+```
+
+### 13.2 JSON Examples
+
+**Success — single resource (201):**
+```json
+{
+  "success": true,
+  "statusCode": 201,
+  "message": "Order created successfully",
+  "data": { "id": "uuid-...", "status": "PENDING", "totalPrice": "150000" }
+}
+```
+
+**Success — paginated list (200):**
+```json
+{
+  "success": true,
+  "statusCode": 200,
+  "message": "Orders fetched successfully",
+  "data": [],
+  "meta": { "total": 245, "page": 1, "limit": 20, "totalPages": 13, "hasNextPage": true, "hasPreviousPage": false }
+}
+```
+
+**Error — 400 insufficient stock:**
+```json
+{
+  "success": false,
+  "statusCode": 400,
+  "error": "Bad Request",
+  "message": "Insufficient stock for the requested order",
+  "details": [{ "ingredientId": 3, "name": "Beef", "required": 300, "available": 150 }],
+  "timestamp": "2024-01-15T08:30:00.000Z",
+  "path": "/api/v1/orders"
+}
+```
+
+**Error — 404 not found:**
+```json
+{
+  "success": false,
+  "statusCode": 404,
+  "error": "Not Found",
+  "message": "Order with id 'uuid-...' not found",
+  "timestamp": "2024-01-15T08:30:00.000Z",
+  "path": "/api/v1/orders/uuid-..."
+}
+```
+
+### 13.3 HTTP Status Code Map
+
+| Scenario | HTTP | NestJS Exception |
+|---|---|---|
+| Resource created | `201` | *(return directly)* |
+| Resource fetched / list | `200` | *(return directly)* |
+| Validation / business rule fail | `400` | `BadRequestException` |
+| Unauthenticated | `401` | `UnauthorizedException` |
+| Forbidden (RBAC) | `403` | `ForbiddenException` |
+| Record not found | `404` | `NotFoundException` |
+| Unique constraint violated | `409` | `ConflictException` |
+| Unhandled server error | `500` | *(bubble to filter)* |
+
+---
+
+## 14. Constants — Catalogue
+
+> **NEVER** hard-code magic strings, numbers, or status values inline. All constants live in `src/core/constants/`.
+
+### 14.1 HTTP Constants
+
+```typescript
+// src/core/constants/http.constants.ts
+export const HTTP_STATUS = {
+  OK:                    200,
+  CREATED:               201,
+  NO_CONTENT:            204,
+  BAD_REQUEST:           400,
+  UNAUTHORIZED:          401,
+  FORBIDDEN:             403,
+  NOT_FOUND:             404,
+  CONFLICT:              409,
+  UNPROCESSABLE_ENTITY:  422,
+  INTERNAL_SERVER_ERROR: 500,
+} as const;
+
+export const HTTP_MESSAGES = {
+  CREATED:      'Resource created successfully',
+  FETCHED:      'Resource fetched successfully',
+  UPDATED:      'Resource updated successfully',
+  DELETED:      'Resource deleted successfully',
+  LIST_FETCHED: 'List fetched successfully',
+} as const;
+```
+
+### 14.2 Prisma Error Codes
+
+```typescript
+// src/core/constants/prisma.constants.ts
+export const PRISMA_ERROR_CODES = {
+  UNIQUE_CONSTRAINT:   'P2002',  // → 409 ConflictException
+  RECORD_NOT_FOUND:    'P2025',  // → 404 NotFoundException
+  FOREIGN_KEY:         'P2003',  // → 400 BadRequestException
+  REQUIRED_FIELD:      'P2011',  // → 400 BadRequestException
+  TRANSACTION_FAILED:  'P2034',  // → 500 Internal
+} as const;
+```
+
+### 14.3 Domain Enums
+
+```typescript
+// src/core/constants/domain.constants.ts
+
+/** Order lifecycle — mirrors Prisma schema enum */
+export enum OrderStatus {
+  PENDING              = 'PENDING',
+  CONFIRMED            = 'CONFIRMED',
+  IN_PROGRESS          = 'IN_PROGRESS',
+  COMPLETED            = 'COMPLETED',
+  CANCELLED            = 'CANCELLED',
+  FAILED_OUT_OF_STOCK  = 'FAILED_OUT_OF_STOCK',
+}
+
+/** Ingredient unit of measure — enforces UoM rule (Section 9) */
+export enum IngredientUnit {
+  GRAM    = 'GRAM',    // solid ingredients
+  ML      = 'ML',      // liquid ingredients
+  PIECES  = 'PIECES',  // countable items
+}
+
+/** User roles — used by RBAC guard */
+export enum UserRole {
+  ADMIN   = 'ADMIN',
+  MANAGER = 'MANAGER',
+  STAFF   = 'STAFF',
+}
+```
+
+### 14.4 Pagination Defaults
+
+```typescript
+// src/core/constants/pagination.constants.ts
+export const PAGINATION = {
+  DEFAULT_PAGE:  1,
+  DEFAULT_LIMIT: 20,
+  MAX_LIMIT:     100,
+} as const;
+```
+
+### 14.5 Cache TTL & Key Patterns
+
+```typescript
+// src/core/constants/cache.constants.ts
+export const CACHE_TTL = {
+  SHORT:    60,      // 1 min  — volatile resources
+  DEFAULT:  300,     // 5 min  — standard lists (dishes, ingredients)
+  LONG:     3_600,   // 1 hr   — near-static data (categories)
+  FOREVER:  0,       // no expiry — use with caution
+} as const;
+
+export const CACHE_KEYS = {
+  dishes: {
+    all:  ()                      => 'dishes:all' as const,
+    byId: (id: number | string)   => `dishes:${id}` as const,
+  },
+  ingredients: {
+    all:  ()                      => 'ingredients:all' as const,
+    byId: (id: number | string)   => `ingredients:${id}` as const,
+  },
+  orders: {
+    byId: (id: string)            => `orders:${id}` as const,
+  },
+} as const;
+```
+
+---
+
+## 15. Core Utilities — Reusable Infrastructure
+
+> All utilities live under `src/core/`. They MUST NOT contain domain/business logic.
+
+### 15.1 Response Builder
+
+```typescript
+// src/core/response/response.builder.ts
+import { HTTP_STATUS, HTTP_MESSAGES } from '../constants/http.constants';
+import { ApiSuccessResponse, PaginationMeta } from './api-response.interface';
+
+export class ResponseBuilder {
+  static success<T>(
+    data: T,
+    message  = HTTP_MESSAGES.FETCHED,
+    statusCode = HTTP_STATUS.OK,
+  ): ApiSuccessResponse<T> {
+    return { success: true, statusCode, message, data };
+  }
+
+  static created<T>(data: T, message = HTTP_MESSAGES.CREATED): ApiSuccessResponse<T> {
+    return { success: true, statusCode: HTTP_STATUS.CREATED, message, data };
+  }
+
+  static paginated<T>(
+    data: T[],
+    meta: PaginationMeta,
+    message = HTTP_MESSAGES.LIST_FETCHED,
+  ): ApiSuccessResponse<T[]> {
+    return { success: true, statusCode: HTTP_STATUS.OK, message, data, meta };
+  }
+
+  static deleted(message = HTTP_MESSAGES.DELETED): ApiSuccessResponse<null> {
+    return { success: true, statusCode: HTTP_STATUS.OK, message, data: null };
+  }
+}
+```
+
+**Usage in Controller:**
+```typescript
+// Good ✅ — wraps result in typed envelope
+@Post()
+async create(@Body() dto: CreateOrderDto): Promise<ApiSuccessResponse<OrderResponseDto>> {
+  const order = await this.ordersService.create(dto);
+  return ResponseBuilder.created(order, 'Order created successfully');
+}
+
+// Good ✅ — paginated list
+@Get()
+async findAll(@Query() query: PaginationQueryDto): Promise<ApiSuccessResponse<OrderResponseDto[]>> {
+  return this.ordersService.findAll(query); // service returns ResponseBuilder.paginated()
+}
+```
+
+### 15.2 Global Exception Filter
+
+```typescript
+// src/core/filters/http-exception.filter.ts
+import {
+  ExceptionFilter, Catch, ArgumentsHost,
+  HttpException, HttpStatus, Logger,
+} from '@nestjs/common';
+import { Request, Response } from 'express';
+import { Prisma } from '@prisma/client';
+import { PRISMA_ERROR_CODES } from '../constants/prisma.constants';
+import { ApiErrorResponse } from '../response/api-response.interface';
+
+@Catch()
+export class GlobalExceptionFilter implements ExceptionFilter {
+  private readonly logger = new Logger(GlobalExceptionFilter.name);
+
+  catch(exception: unknown, host: ArgumentsHost): void {
+    const ctx      = host.switchToHttp();
+    const response = ctx.getResponse<Response>();
+    const request  = ctx.getRequest<Request>();
+
+    let statusCode = HttpStatus.INTERNAL_SERVER_ERROR;
+    let message    = 'Internal server error';
+    let details: unknown;
+
+    if (exception instanceof HttpException) {
+      statusCode   = exception.getStatus();
+      const body   = exception.getResponse();
+      message      = typeof body === 'string' ? body : (body as Record<string, unknown>).message as string ?? message;
+      details      = typeof body === 'object'  ? (body as Record<string, unknown>).details : undefined;
+    } else if (exception instanceof Prisma.PrismaClientKnownRequestError) {
+      ({ statusCode, message } = this.mapPrismaError(exception));
+    } else {
+      this.logger.error(exception);
+    }
+
+    const payload: ApiErrorResponse = {
+      success:   false,
+      statusCode,
+      error:     HttpStatus[statusCode]?.replace(/_/g, ' ').replace(/\b\w/g, c => c.toUpperCase()) ?? 'Error',
+      message,
+      details,
+      timestamp: new Date().toISOString(),
+      path:      request.url,
+    };
+
+    response.status(statusCode).json(payload);
+  }
+
+  private mapPrismaError(
+    err: Prisma.PrismaClientKnownRequestError,
+  ): { statusCode: number; message: string } {
+    switch (err.code) {
+      case PRISMA_ERROR_CODES.UNIQUE_CONSTRAINT:
+        return {
+          statusCode: HttpStatus.CONFLICT,
+          message: `Unique constraint violation on: ${(err.meta?.target as string[])?.join(', ')}`,
+        };
+      case PRISMA_ERROR_CODES.RECORD_NOT_FOUND:
+        return { statusCode: HttpStatus.NOT_FOUND,    message: 'Record not found' };
+      case PRISMA_ERROR_CODES.FOREIGN_KEY:
+        return { statusCode: HttpStatus.BAD_REQUEST,  message: 'Related record does not exist' };
+      default:
+        return { statusCode: HttpStatus.INTERNAL_SERVER_ERROR, message: 'Database error' };
+    }
+  }
+}
+```
+
+**Register once in `main.ts`:**
+```typescript
+app.useGlobalFilters(new GlobalExceptionFilter());
+```
+
+### 15.3 Pagination Helper
+
+```typescript
+// src/core/helpers/pagination.helper.ts
+import { PAGINATION } from '../constants/pagination.constants';
+import { PaginationMeta } from '../response/api-response.interface';
+
+export interface PaginationQuery {
+  page?:  number;
+  limit?: number;
+}
+
+export function parsePagination(query: PaginationQuery): { skip: number; take: number } {
+  const page  = Math.max(1, query.page  ?? PAGINATION.DEFAULT_PAGE);
+  const limit = Math.min(query.limit    ?? PAGINATION.DEFAULT_LIMIT, PAGINATION.MAX_LIMIT);
+  return { skip: (page - 1) * limit, take: limit };
+}
+
+export function buildMeta(total: number, query: PaginationQuery): PaginationMeta {
+  const page       = Math.max(1, query.page  ?? PAGINATION.DEFAULT_PAGE);
+  const limit      = Math.min(query.limit    ?? PAGINATION.DEFAULT_LIMIT, PAGINATION.MAX_LIMIT);
+  const totalPages = Math.ceil(total / limit);
+  return { total, page, limit, totalPages, hasNextPage: page < totalPages, hasPreviousPage: page > 1 };
+}
+```
+
+**Usage in Service:**
+```typescript
+async findAll(query: PaginationQuery): Promise<ApiSuccessResponse<OrderResponseDto[]>> {
+  const { skip, take } = parsePagination(query);
+  const [data, total]  = await this.prisma.$transaction([
+    this.prisma.order.findMany({ skip, take, orderBy: { createdAt: 'desc' } }),
+    this.prisma.order.count(),
+  ]);
+  return ResponseBuilder.paginated(data, buildMeta(total, query));
+}
+```
+
+### 15.4 Reusable Swagger Decorators
+
+```typescript
+// src/core/decorators/api-paginated-response.decorator.ts
+import { applyDecorators, Type } from '@nestjs/common';
+import { ApiOkResponse, getSchemaPath } from '@nestjs/swagger';
+
+export const ApiPaginatedResponse = <T extends Type<unknown>>(model: T) =>
+  applyDecorators(
+    ApiOkResponse({
+      schema: {
+        allOf: [
+          {
+            properties: {
+              success:    { type: 'boolean', example: true },
+              statusCode: { type: 'number',  example: 200 },
+              message:    { type: 'string',  example: 'List fetched successfully' },
+              data:       { type: 'array', items: { $ref: getSchemaPath(model) } },
+              meta: {
+                type: 'object',
+                properties: {
+                  total:          { type: 'number' },
+                  page:           { type: 'number' },
+                  limit:          { type: 'number' },
+                  totalPages:     { type: 'number' },
+                  hasNextPage:    { type: 'boolean' },
+                  hasPreviousPage:{ type: 'boolean' },
+                },
+              },
+            },
+          },
+        ],
+      },
+    }),
+  );
+```
+
+```typescript
+// src/core/decorators/current-user.decorator.ts
+import { createParamDecorator, ExecutionContext } from '@nestjs/common';
+import { Request } from 'express';
+
+export const CurrentUser = createParamDecorator(
+  (_data: unknown, ctx: ExecutionContext) => {
+    const request = ctx.switchToHttp().getRequest<Request>();
+    return request.user;
+  },
+);
+```
+
+```typescript
+// src/core/decorators/public.decorator.ts — marks endpoints that bypass JWT guard
+import { SetMetadata } from '@nestjs/common';
+export const IS_PUBLIC_KEY = 'isPublic' as const;
+export const Public = () => SetMetadata(IS_PUBLIC_KEY, true);
+```
+
+**Usage:**
+```typescript
+@Get()
+@ApiPaginatedResponse(OrderResponseDto)
+@ApiOperation({ summary: 'List orders with pagination' })
+async findAll(@Query() query: PaginationQueryDto) { ... }
+
+@Get('profile')
+async profile(@CurrentUser() user: UserPayload) { ... }
+
+@Post('login')
+@Public()
+async login(@Body() dto: LoginDto) { ... }
+```
+
+### 15.5 Typed Environment Config
+
+```typescript
+// src/core/config/app.config.ts
+import { registerAs } from '@nestjs/config';
+
+export const appConfig = registerAs('app', () => ({
+  port:        parseInt(process.env.PORT ?? '3000', 10),
+  nodeEnv:     process.env.NODE_ENV ?? 'development',
+  apiPrefix:   process.env.API_PREFIX ?? 'api/v1',
+  corsOrigins: process.env.CORS_ORIGINS?.split(',') ?? ['http://localhost:3000'],
+  redis: {
+    host:     process.env.REDIS_HOST ?? 'localhost',
+    port:     parseInt(process.env.REDIS_PORT ?? '6379', 10),
+    password: process.env.REDIS_PASSWORD ?? '',
+  },
+}));
+
+export type AppConfig = ReturnType<typeof appConfig>;
+```
+
+### 15.6 Core Folder Structure (Complete)
+
+```text
+src/core/
+├── config/
+│   └── app.config.ts              # Typed env config via @nestjs/config
+├── constants/
+│   ├── http.constants.ts          # HTTP_STATUS, HTTP_MESSAGES
+│   ├── prisma.constants.ts        # PRISMA_ERROR_CODES
+│   ├── domain.constants.ts        # OrderStatus, IngredientUnit, UserRole enums
+│   ├── pagination.constants.ts    # PAGINATION defaults
+│   └── cache.constants.ts         # CACHE_TTL, CACHE_KEYS factories
+├── decorators/
+│   ├── api-paginated-response.decorator.ts  # @ApiPaginatedResponse(Model)
+│   ├── current-user.decorator.ts            # @CurrentUser()
+│   └── public.decorator.ts                  # @Public()
+├── filters/
+│   └── http-exception.filter.ts   # GlobalExceptionFilter (catches all + Prisma)
+├── helpers/
+│   └── pagination.helper.ts       # parsePagination(), buildMeta()
+├── response/
+│   ├── api-response.interface.ts  # ApiSuccessResponse, PaginationMeta, ApiErrorResponse
+│   └── response.builder.ts        # ResponseBuilder.success/created/paginated/deleted
+├── prisma/
+│   ├── prisma.module.ts           # @Global() PrismaModule
+│   └── prisma.service.ts
+└── redis/
+    ├── redis.module.ts
+    └── redis.service.ts
+```

@@ -1,0 +1,317 @@
+---
+description: Testing Conventions & Service Test Rules — OMS Central Kitchen
+globs: src/**/*.spec.ts, src/**/*.e2e-spec.ts, test/**/*.ts
+alwaysApply: true
+---
+
+# 🧪 Testing Conventions — OMS Backend
+
+You are a **Senior QA Engineer and NestJS Testing Expert**.  
+Every service function you write MUST have a corresponding test. This document defines the exact testing conventions, patterns, and required test cases for each module in the OMS system.
+
+---
+
+## 1. Core Principles
+
+- **Framework**: Jest + `@nestjs/testing` (`Test.createTestingModule`).
+- **Pattern**: **Arrange → Act → Assert** (AAA). Never mix these three phases.
+- **Coverage**: Every `public` method in a Service MUST have tests for:
+  1. ✅ Happy Path (normal successful flow)
+  2. ❌ Error Path (expected failures, e.g., Not Found, Conflict)
+  3. ⚠️ Edge Case (boundary conditions specific to OMS business logic)
+- **Isolation**: Unit tests MUST mock all external dependencies (PrismaService, RedisService, BullMQ). Never hit a real database in unit tests.
+- **Integration Tests**: Use a real test database (separate `DATABASE_URL_TEST` env) with `beforeEach` database reset for integration-level tests.
+
+---
+
+## 2. File Naming & Location
+
+```
+src/
+└── modules/
+    ├── ingredients/
+    │   ├── ingredients.service.ts
+    │   └── ingredients.service.spec.ts     ← Unit Test (mocked Prisma)
+    ├── dishes/
+    │   ├── dishes.service.ts
+    │   └── dishes.service.spec.ts
+    └── orders/
+        ├── orders.service.ts
+        └── orders.service.spec.ts          ← Most critical tests live here
+test/
+└── orders.e2e-spec.ts                      ← Integration/E2E Test (real DB)
+```
+
+**Rule**: Test file is colocated with the source file it tests (`*.service.spec.ts` next to `*.service.ts`).
+
+---
+
+## 3. Test Module Setup Template
+
+```typescript
+// *.service.spec.ts — Standard setup boilerplate
+import { Test, TestingModule } from '@nestjs/testing';
+import { IngredientsService } from './ingredients.service';
+import { PrismaService } from '../../core/prisma/prisma.service';
+
+// Mock factory: returns jest.fn() for every method used
+const mockPrismaService = {
+  ingredient: {
+    findMany: jest.fn(),
+    findUnique: jest.fn(),
+    create: jest.fn(),
+    update: jest.fn(),
+  },
+  $transaction: jest.fn(),
+};
+
+describe('IngredientsService', () => {
+  let service: IngredientsService;
+  let prisma: typeof mockPrismaService;
+
+  beforeEach(async () => {
+    const module: TestingModule = await Test.createTestingModule({
+      providers: [
+        IngredientsService,
+        { provide: PrismaService, useValue: mockPrismaService },
+      ],
+    }).compile();
+
+    service = module.get<IngredientsService>(IngredientsService);
+    prisma = module.get(PrismaService);
+
+    jest.clearAllMocks(); // ← Reset between each test to prevent bleed
+  });
+```
+
+---
+
+## 4. Module-Specific Required Tests
+
+### 📦 IngredientsService
+
+```typescript
+describe('findAll', () => {
+  it('should return a list of ingredients with stock quantities', async () => {
+    // Arrange
+    const mockIngredients = [
+      { id: '1', name: 'Beef', unit: 'g', stockQuantity: 5000 },
+    ];
+    prisma.ingredient.findMany.mockResolvedValue(mockIngredients);
+
+    // Act
+    const result = await service.findAll();
+
+    // Assert
+    expect(result).toEqual(mockIngredients);
+    expect(prisma.ingredient.findMany).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('findOneById', () => {
+  it('should throw NotFoundException when ingredient does not exist', async () => {
+    prisma.ingredient.findUnique.mockResolvedValue(null);
+    await expect(service.findOneById('non-existent-id')).rejects.toThrow(NotFoundException);
+  });
+});
+```
+
+---
+
+### 🍽️ DishesService
+
+```typescript
+describe('findAllWithRecipes', () => {
+  it('should return dishes with nested recipe and ingredient details', async () => {
+    // Arrange
+    const mockDishes = [{
+      id: '1', name: 'Beef Burger', price: '89000',
+      recipes: [{
+        ingredientId: '3', quantityRequired: '150',
+        ingredient: { name: 'Beef', unit: 'g', stockQuantity: '5000' },
+      }],
+    }];
+    prisma.dish.findMany.mockResolvedValue(mockDishes);
+
+    // Act
+    const result = await service.findAllWithRecipes();
+
+    // Assert
+    expect(result).toHaveLength(1);
+    expect(result[0].recipes[0].ingredient.name).toBe('Beef');
+    // Verify include was used (no N+1)
+    expect(prisma.dish.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({ include: expect.anything() })
+    );
+  });
+});
+```
+
+---
+
+### 🛒 OrdersService — Most Critical Module
+
+#### Test Case 1: Happy Path (Đủ kho)
+```typescript
+describe('createOrder', () => {
+  it('[HAPPY PATH] should create a COMPLETED order and deduct stock when ingredients are sufficient', async () => {
+    // Arrange
+    const createDto = { items: [{ dishId: 'dish-1', quantity: 2 }] };
+    const mockDishes = [{ id: 'dish-1', price: '89000', recipes: [{ ingredientId: 'ing-1', quantityRequired: '150' }] }];
+    const mockLockedIngredients = [{ id: 'ing-1', stock_quantity: 500 }]; // 500g > 300g needed
+    const mockCreatedOrder = { id: 'order-1', status: 'COMPLETED', totalPrice: '178000' };
+
+    // Mock transaction to capture the callback and execute it with mock tx
+    prisma.$transaction.mockImplementation(async (cb) => {
+      const mockTx = {
+        $queryRaw: jest.fn().mockResolvedValue(mockLockedIngredients),
+        ingredient: { update: jest.fn().mockResolvedValue({}) },
+        order: { create: jest.fn().mockResolvedValue(mockCreatedOrder) },
+      };
+      return cb(mockTx);
+    });
+
+    // Act
+    const result = await service.createOrder(createDto);
+
+    // Assert
+    expect(result.status).toBe('COMPLETED');
+    expect(prisma.$transaction).toHaveBeenCalledTimes(1);
+  });
+```
+
+#### Test Case 2: Insufficient Stock — Audit Log (Thiếu kho)
+```typescript
+  it('[OUT OF STOCK] should save a FAILED_OUT_OF_STOCK audit order AND throw BadRequestException', async () => {
+    // Arrange
+    const mockLockedIngredients = [{ id: 'ing-1', stock_quantity: 100 }]; // 100g < 300g needed
+    let auditOrderCreated = false;
+
+    prisma.$transaction.mockImplementation(async (cb) => {
+      const mockTx = {
+        $queryRaw: jest.fn().mockResolvedValue(mockLockedIngredients),
+        order: {
+          create: jest.fn().mockImplementation((args) => {
+            // Verify the audit log is being saved
+            if (args.data.status === 'FAILED_OUT_OF_STOCK') auditOrderCreated = true;
+            return Promise.resolve({ id: 'audit-order-id', ...args.data });
+          }),
+        },
+      };
+      try { await cb(mockTx); } catch (e) { throw e; }
+    });
+
+    // Act & Assert
+    await expect(service.createOrder(createDto)).rejects.toThrow(BadRequestException);
+    expect(auditOrderCreated).toBe(true); // ← Critical: audit log MUST be saved even on failure
+  });
+```
+
+#### Test Case 3: Concurrency Edge Case (Race Condition Protection)
+```typescript
+  it('[CONCURRENCY] should allow only N orders when stock is finite under concurrent load', async () => {
+    // Arrange: Stock sufficient for exactly 2 orders of 1 item (150g each, 300g total)
+    // This test validates that Pessimistic Locking prevents negative stock
+
+    // Act: Fire 5 concurrent requests simultaneously
+    const results = await Promise.allSettled([
+      service.createOrder(payloadOneBurger),
+      service.createOrder(payloadOneBurger),
+      service.createOrder(payloadOneBurger),
+      service.createOrder(payloadOneBurger),
+      service.createOrder(payloadOneBurger),
+    ]);
+
+    // Assert
+    const fulfilled = results.filter(r => r.status === 'fulfilled');
+    const rejected  = results.filter(r => r.status === 'rejected');
+
+    expect(fulfilled).toHaveLength(2);   // Only 2 should succeed
+    expect(rejected).toHaveLength(3);    // Others must fail gracefully
+
+    // Verify stock was never negative (fetch from DB and check)
+    const ingredient = await prismaClient.ingredient.findUnique({ where: { id: 'ing-beef' } });
+    expect(Number(ingredient.stockQuantity)).toBeGreaterThanOrEqual(0); // ← NEVER negative
+  });
+});
+```
+
+---
+
+## 5. Variable Naming in Tests
+
+| Variable Prefix | Purpose | Example |
+|----------------|---------|---------|
+| `mock` | Mocked data / mock function implementations | `mockDishes`, `mockPrismaService` |
+| `input` / `dto` | Input data being passed to the service | `inputCreateDto` |
+| `actual` | Result from the service call (what we got) | `actualResult` |
+| `expected` | What we expect the result to be | `expectedOrder` |
+| `spy` | `jest.spyOn` wrappers | `spyTransaction` |
+
+---
+
+## 6. What To Mock vs What Not To Mock
+
+| Dependency | Mock in Unit Test? | Reason |
+|-----------|-------------------|--------|
+| `PrismaService` | ✅ Yes | DB I/O is slow and non-deterministic |
+| `RedisService` | ✅ Yes | Network I/O |
+| `BullMQ Queue` | ✅ Yes | Background job I/O |
+| `class-validator` | ❌ No | Lightweight — let it run |
+| `Decimal.js` / math | ❌ No | Pure computation — must test for real |
+| Real DB | ✅ Only in E2E tests | Use `DATABASE_URL_TEST` pointing to a test DB |
+
+---
+
+## 7. E2E Integration Test Template (Orders Critical Path)
+
+```typescript
+// test/orders.e2e-spec.ts
+import { INestApplication } from '@nestjs/common';
+import * as request from 'supertest';
+
+describe('OrdersController (e2e)', () => {
+  let app: INestApplication;
+
+  beforeAll(async () => {
+    // Bootstrap with real test DB — run prisma migrate reset first
+    const moduleRef = await Test.createTestingModule({ imports: [AppModule] }).compile();
+    app = moduleRef.createNestApplication();
+    await app.init();
+  });
+
+  afterAll(async () => await app.close());
+
+  it('POST /api/v1/orders → 201 with COMPLETED status when stock sufficient', async () => {
+    const res = await request(app.getHttpServer())
+      .post('/api/v1/orders')
+      .send({ items: [{ dishId: '<seeded-dish-id>', quantity: 1 }] })
+      .expect(201);
+
+    expect(res.body.status).toBe('COMPLETED');
+  });
+
+  it('POST /api/v1/orders → 400 with missing list when stock insufficient', async () => {
+    const res = await request(app.getHttpServer())
+      .post('/api/v1/orders')
+      .send({ items: [{ dishId: '<seeded-dish-id>', quantity: 9999 }] })
+      .expect(400);
+
+    expect(res.body).toHaveProperty('missing');
+    expect(Array.isArray(res.body.missing)).toBe(true);
+  });
+});
+```
+
+---
+
+## 8. Forbidden Test Patterns
+
+| ❌ NEVER | ✅ Instead |
+|---------|-----------|
+| `it('should work')` — vague test name | Describe input state + expected output: `it('should throw NotFoundException when dish id does not exist')` |
+| `expect(result).toBeTruthy()` | Assert the exact shape: `expect(result.status).toBe('COMPLETED')` |
+| Mock and forget (no assertion on mock calls) | Assert critical calls: `expect(prisma.$transaction).toHaveBeenCalledTimes(1)` |
+| Forget `jest.clearAllMocks()` in `beforeEach` | Always clear mocks to prevent test bleed |
+| Test private methods directly | Test private behavior through public method outcomes |
+| Skip Concurrency Test for orders | This test is **mandatory** — it validates the entire locking mechanism |

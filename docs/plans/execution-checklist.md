@@ -5,6 +5,38 @@
 > - Mỗi task có **Tiêu chí Xác nhận (AC)** — chỉ tick `[x]` khi AC được thỏa mãn hoàn toàn.
 > - Thứ tự thực hiện: Phase 1 → 2 → 3 → 3.5 → 4. Không được bỏ qua Phase.
 
+## QUY TẮC TESTING BẮT BUỘC (Non-Negotiable)
+
+> **Áp dụng từ Phase 2 trở đi. Mọi API / service function phải có test trước khi tick `[x]`.**
+
+### Cấu trúc file test
+- Unit test đặt cạnh file service: `*.service.spec.ts` (colocated)
+- E2E test đặt trong `test/`: `*.e2e-spec.ts`
+- Chạy test: `npm test` | Coverage: `npm run test:cov` | CI: `npm run test:ci`
+
+### Mỗi `public` method trong Service BẮT BUỘC có đủ 3 loại test
+| Loại | Ký hiệu | Mô tả |
+|---|---|---|
+| Happy Path | `[HAPPY PATH]` | Flow thành công bình thường |
+| Error Path | `[ERROR PATH]` | Exception có thể dự đoán (404, 409, 400) |
+| Edge Case | `[EDGE CASE]` | Điều kiện biên đặc thù của OMS |
+
+### Mock rules
+- `PrismaService`, `RedisService`, `BullMQ` → **luôn mock** trong unit test
+- `class-validator`, math/Decimal → **không mock** — để chạy thật
+- Luôn gọi `jest.clearAllMocks()` trong `beforeEach`
+
+### Coverage threshold (CI sẽ fail nếu dưới ngưỡng)
+- Branches: **80%** | Functions: **85%** | Lines: **85%** | Statements: **85%**
+
+### Forbidden patterns
+- ❌ Tên test mơ hồ: `it('should work')` → ✅ Mô tả input + expected output
+- ❌ `expect(result).toBeTruthy()` → ✅ Assert exact shape
+- ❌ Không assert mock calls cho logic quan trọng
+- ❌ Bỏ qua Concurrency Test cho OrdersService
+
+---
+
 ---
 
 ## PHASE 1 — Kiến trúc Hạ tầng & Database

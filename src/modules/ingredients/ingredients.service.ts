@@ -2,31 +2,22 @@
 import { ConflictException, Injectable, NotFoundException } from '@nestjs/common';
 import { Ingredient, Prisma } from '@prisma/client';
 import { PrismaService } from '../../core/prisma/prisma.service';
+import { buildMeta } from '../../core/helpers/pagination.helper';
+import { ApiSuccessResponse } from '../../core/response/api-response.interface';
+import { ResponseBuilder } from '../../core/response/response.builder';
 import { GetIngredientsQueryDto } from './dto/get-ingredients-query.dto';
-
-export interface PaginatedResult<T> {
-  data: T[];
-  meta: {
-    page: number;
-    limit: number;
-    total: number;
-    totalPages: number;
-  };
-}
 
 @Injectable()
 export class IngredientsService {
   constructor(private readonly prisma: PrismaService) {}
 
-  async findAll(query: GetIngredientsQueryDto): Promise<PaginatedResult<Ingredient>> {
+  async findAll(query: GetIngredientsQueryDto): Promise<ApiSuccessResponse<Ingredient[]>> {
     const { page, limit, search, sortBy, sortOrder } = query;
     const skip = (page - 1) * limit;
 
     const where: Prisma.IngredientWhereInput = {
       deletedAt: null,
-      ...(search && {
-        name: { contains: search, mode: 'insensitive' },
-      }),
+      ...(search && { name: { contains: search, mode: 'insensitive' } }),
     };
 
     const orderBy: Prisma.IngredientOrderByWithRelationInput = { [sortBy]: sortOrder };
@@ -36,16 +27,13 @@ export class IngredientsService {
       this.prisma.ingredient.count({ where }),
     ]);
 
-    return {
-      data,
-      meta: { page, limit, total, totalPages: Math.ceil(total / limit) },
-    };
+    return ResponseBuilder.paginated(data, buildMeta(total, { page, limit }));
   }
 
-  async softDelete(id: string): Promise<void> {
+  async softDelete(id: string): Promise<ApiSuccessResponse<null>> {
     const ingredient = await this.prisma.ingredient.findUnique({ where: { id } });
     if (!ingredient || ingredient.deletedAt !== null) {
-      throw new NotFoundException(`Ingredient ${id} not found`);
+      throw new NotFoundException(`Không tìm thấy nguyên liệu với id: ${id}`);
     }
 
     const activeRecipes = await this.prisma.recipe.findMany({
@@ -55,15 +43,13 @@ export class IngredientsService {
 
     if (activeRecipes.length > 0) {
       throw new ConflictException({
-        message: 'Ingredient is still referenced by active recipes',
-        error: { code: 'INGREDIENT_IN_USE' },
+        message: 'Nguyên liệu đang được sử dụng trong công thức món ăn',
+        error:   { code: 'INGREDIENT_IN_USE' },
         details: activeRecipes.map((r) => ({ dishId: r.dish.id, dishName: r.dish.name })),
       });
     }
 
-    await this.prisma.ingredient.update({
-      where: { id },
-      data: { deletedAt: new Date() },
-    });
+    await this.prisma.ingredient.update({ where: { id }, data: { deletedAt: new Date() } });
+    return ResponseBuilder.deleted('Xóa nguyên liệu thành công');
   }
 }

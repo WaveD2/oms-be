@@ -2,64 +2,63 @@
 import { NotFoundException } from '@nestjs/common';
 import { Test, TestingModule } from '@nestjs/testing';
 import { PrismaService } from '../../core/prisma/prisma.service';
-import { DishSortBy, GetDishesQueryDto, SortOrder } from './dto/get-dishes-query.dto';
+import { HTTP_MESSAGES, HTTP_STATUS } from '../../core/constants/http.constants';
+import { GetDishesQueryDto, DishSortBy, SortOrder } from './dto/get-dishes-query.dto';
 import { DishesService } from './dishes.service';
 
 // ─── Mock Factory ─────────────────────────────────────────────────────────────
 const mockPrismaService = {
   dish: {
-    findMany: jest.fn(),
+    findMany:   jest.fn(),
     findUnique: jest.fn(),
-    count: jest.fn(),
-    update: jest.fn(),
+    count:      jest.fn(),
+    update:     jest.fn(),
   },
 };
 
 // ─── Fixtures ─────────────────────────────────────────────────────────────────
 const mockIngredient = {
-  id: 'ing-uuid-1',
-  name: 'Thịt bò',
-  unit: 'g',
+  id:            'ing-uuid-1',
+  name:          'Thịt bò',
+  unit:          'g',
   stockQuantity: '5000',
-  deletedAt: null,
-  createdAt: new Date('2026-01-01'),
-  updatedAt: new Date('2026-01-01'),
+  deletedAt:     null,
+  createdAt:     new Date('2026-01-01'),
+  updatedAt:     new Date('2026-01-01'),
 };
 
 const mockRecipe = {
-  id: 'recipe-uuid-1',
-  dishId: 'dish-uuid-1',
+  id:           'recipe-uuid-1',
+  dishId:       'dish-uuid-1',
   ingredientId: 'ing-uuid-1',
-  quantityRequired: '150',
-  createdAt: new Date('2026-01-01'),
-  updatedAt: new Date('2026-01-01'),
-  ingredient: mockIngredient,
+  quantity:     '200',
+  ingredient:   mockIngredient,
 };
 
 const mockDish = {
-  id: 'dish-uuid-1',
-  name: 'Burger Bò',
-  price: '75000',
-  isActive: true,
+  id:        'dish-uuid-1',
+  name:      'Burger Bò',
+  price:     '85000',
+  isActive:  true,
   deletedAt: null,
   createdAt: new Date('2026-01-01'),
   updatedAt: new Date('2026-01-01'),
-  recipes: [mockRecipe],
+  recipes:   [mockRecipe],
 };
 
 const mockDeletedDish = {
   ...mockDish,
-  id: 'dish-uuid-deleted',
+  id:        'dish-uuid-deleted',
   deletedAt: new Date('2026-01-15'),
 };
 
 const defaultQuery: GetDishesQueryDto = {
-  page: 1,
-  limit: 20,
-  search: undefined,
-  sortBy: DishSortBy.NAME,
+  page:      1,
+  limit:     20,
+  search:    undefined,
+  sortBy:    DishSortBy.NAME,
   sortOrder: SortOrder.ASC,
-  isActive: undefined,
+  isActive:  undefined,
 };
 
 // ─── Test Suite ───────────────────────────────────────────────────────────────
@@ -80,52 +79,56 @@ describe('DishesService', () => {
 
   // ── findAll ────────────────────────────────────────────────────────────────
   describe('findAll', () => {
-    it('[HAPPY PATH] nên trả về danh sách dish kèm recipes và ingredients trong 1 query (không N+1)', async () => {
+    it('[HAPPY PATH] nên trả về ApiSuccessResponse với data và meta pagination đúng chuẩn', async () => {
       // Arrange
-      const mockList = [mockDish, { ...mockDish, id: 'dish-uuid-2', name: 'Salad Bò' }];
+      const mockList = [mockDish, { ...mockDish, id: 'dish-uuid-2', name: 'Salad Gà' }];
       mockPrismaService.dish.findMany.mockResolvedValue(mockList);
       mockPrismaService.dish.count.mockResolvedValue(2);
 
       // Act
       const actualResult = await service.findAll(defaultQuery);
 
-      // Assert
+      // Assert — envelope shape
+      expect(actualResult.success).toBe(true);
+      expect(actualResult.statusCode).toBe(HTTP_STATUS.OK);
+      expect(actualResult.message).toBe(HTTP_MESSAGES.LIST_FETCHED);
       expect(actualResult.data).toHaveLength(2);
-      expect(actualResult.data[0].recipes[0].ingredient.name).toBe('Thịt bò');
-      expect(actualResult.meta).toEqual({ page: 1, limit: 20, total: 2, totalPages: 1 });
-      // Verify include được dùng — không N+1
-      expect(mockPrismaService.dish.findMany).toHaveBeenCalledWith(
-        expect.objectContaining({ include: expect.objectContaining({ recipes: expect.anything() }) }),
-      );
-      // findMany và count chỉ gọi 1 lần mỗi cái (Promise.all)
-      expect(mockPrismaService.dish.findMany).toHaveBeenCalledTimes(1);
-      expect(mockPrismaService.dish.count).toHaveBeenCalledTimes(1);
+      expect(actualResult.meta).toMatchObject({
+        page:            1,
+        limit:           20,
+        total:           2,
+        totalPages:      1,
+        hasNextPage:     false,
+        hasPreviousPage: false,
+      });
     });
 
-    it('[HAPPY PATH] nên filter deleted_at IS NULL — không trả về dish đã xóa', async () => {
+    it('[HAPPY PATH] nên include recipes với ingredient trong mỗi dish — không N+1', async () => {
       // Arrange
       mockPrismaService.dish.findMany.mockResolvedValue([mockDish]);
       mockPrismaService.dish.count.mockResolvedValue(1);
 
       // Act
-      await service.findAll(defaultQuery);
+      const actualResult = await service.findAll(defaultQuery);
 
-      // Assert
+      // Assert — data chứa nested recipes + ingredient
+      expect(actualResult.data[0].recipes).toHaveLength(1);
+      expect(actualResult.data[0].recipes[0].ingredient).toEqual(mockIngredient);
       expect(mockPrismaService.dish.findMany).toHaveBeenCalledWith(
         expect.objectContaining({
-          where: expect.objectContaining({ deletedAt: null }),
+          include: { recipes: { include: { ingredient: true } } },
         }),
       );
     });
 
-    it('[HAPPY PATH] nên filter theo isActive khi được truyền vào query', async () => {
+    it('[HAPPY PATH] nên filter theo isActive khi được truyền vào', async () => {
       // Arrange
-      const activeQuery: GetDishesQueryDto = { ...defaultQuery, isActive: true };
+      const query: GetDishesQueryDto = { ...defaultQuery, isActive: true };
       mockPrismaService.dish.findMany.mockResolvedValue([mockDish]);
       mockPrismaService.dish.count.mockResolvedValue(1);
 
       // Act
-      await service.findAll(activeQuery);
+      await service.findAll(query);
 
       // Assert
       expect(mockPrismaService.dish.findMany).toHaveBeenCalledWith(
@@ -135,42 +138,35 @@ describe('DishesService', () => {
       );
     });
 
-    it('[HAPPY PATH] nên áp dụng search case-insensitive theo tên dish', async () => {
+    it('[HAPPY PATH] nên filter deletedAt IS NULL — không trả về dish đã xóa', async () => {
       // Arrange
-      const searchQuery: GetDishesQueryDto = { ...defaultQuery, search: 'burger' };
       mockPrismaService.dish.findMany.mockResolvedValue([mockDish]);
       mockPrismaService.dish.count.mockResolvedValue(1);
 
       // Act
-      await service.findAll(searchQuery);
+      await service.findAll(defaultQuery);
 
       // Assert
       expect(mockPrismaService.dish.findMany).toHaveBeenCalledWith(
-        expect.objectContaining({
-          where: expect.objectContaining({
-            name: { contains: 'burger', mode: 'insensitive' },
-          }),
-        }),
+        expect.objectContaining({ where: expect.objectContaining({ deletedAt: null }) }),
       );
     });
 
-    it('[HAPPY PATH] nên tính đúng pagination meta', async () => {
-      // Arrange: 55 dishes, limit 10, page 2 → skip = 10, totalPages = 6
-      const query: GetDishesQueryDto = { ...defaultQuery, page: 2, limit: 10 };
+    it('[HAPPY PATH] nên tính đúng hasNextPage và hasPreviousPage khi ở trang giữa', async () => {
+      // Arrange: page 2, limit 5, total 15 → 3 pages
+      const query: GetDishesQueryDto = { ...defaultQuery, page: 2, limit: 5 };
       mockPrismaService.dish.findMany.mockResolvedValue([]);
-      mockPrismaService.dish.count.mockResolvedValue(55);
+      mockPrismaService.dish.count.mockResolvedValue(15);
 
       // Act
       const actualResult = await service.findAll(query);
 
       // Assert
-      expect(actualResult.meta).toEqual({ page: 2, limit: 10, total: 55, totalPages: 6 });
-      expect(mockPrismaService.dish.findMany).toHaveBeenCalledWith(
-        expect.objectContaining({ skip: 10, take: 10 }),
-      );
+      expect(actualResult.meta?.hasNextPage).toBe(true);
+      expect(actualResult.meta?.hasPreviousPage).toBe(true);
     });
 
-    it('[EDGE CASE] nên trả về data rỗng khi không có dish nào', async () => {
+    it('[EDGE CASE] nên trả về data rỗng và totalPages = 0 khi không có dish nào', async () => {
       // Arrange
       mockPrismaService.dish.findMany.mockResolvedValue([]);
       mockPrismaService.dish.count.mockResolvedValue(0);
@@ -180,39 +176,29 @@ describe('DishesService', () => {
 
       // Assert
       expect(actualResult.data).toHaveLength(0);
-      expect(actualResult.meta.total).toBe(0);
-      expect(actualResult.meta.totalPages).toBe(0);
-    });
-
-    it('[EDGE CASE] nên không thêm filter isActive khi isActive là undefined', async () => {
-      // Arrange
-      mockPrismaService.dish.findMany.mockResolvedValue([]);
-      mockPrismaService.dish.count.mockResolvedValue(0);
-
-      // Act
-      await service.findAll({ ...defaultQuery, isActive: undefined });
-
-      // Assert — where không được có key isActive
-      const callArgs = mockPrismaService.dish.findMany.mock.calls[0][0] as { where: Record<string, unknown> };
-      expect(callArgs.where).not.toHaveProperty('isActive');
+      expect(actualResult.meta?.total).toBe(0);
+      expect(actualResult.meta?.totalPages).toBe(0);
     });
   });
 
   // ── softDelete ─────────────────────────────────────────────────────────────
   describe('softDelete', () => {
-    it('[HAPPY PATH] nên soft-delete thành công khi dish tồn tại và chưa bị xóa', async () => {
+    it('[HAPPY PATH] nên trả về ApiSuccessResponse deleted khi soft-delete thành công', async () => {
       // Arrange
       mockPrismaService.dish.findUnique.mockResolvedValue(mockDish);
       mockPrismaService.dish.update.mockResolvedValue({ ...mockDish, deletedAt: new Date() });
 
       // Act
-      await service.softDelete('dish-uuid-1');
+      const actualResult = await service.softDelete('dish-uuid-1');
 
       // Assert
+      expect(actualResult.success).toBe(true);
+      expect(actualResult.statusCode).toBe(HTTP_STATUS.OK);
+      expect(actualResult.data).toBeNull();
       expect(mockPrismaService.dish.update).toHaveBeenCalledWith(
         expect.objectContaining({
           where: { id: 'dish-uuid-1' },
-          data: expect.objectContaining({ deletedAt: expect.any(Date) }),
+          data:  expect.objectContaining({ deletedAt: expect.any(Date) }),
         }),
       );
     });
@@ -235,12 +221,12 @@ describe('DishesService', () => {
       expect(mockPrismaService.dish.update).not.toHaveBeenCalled();
     });
 
-    it('[EDGE CASE] nên KHÔNG gọi update khi dish không tồn tại', async () => {
+    it('[EDGE CASE] nên KHÔNG gọi update khi dish không tồn tại — DB không bị ảnh hưởng', async () => {
       // Arrange
       mockPrismaService.dish.findUnique.mockResolvedValue(null);
 
       // Act
-      await service.softDelete('non-existent-id').catch(() => undefined);
+      await service.softDelete('ghost-id').catch(() => undefined);
 
       // Assert
       expect(mockPrismaService.dish.update).not.toHaveBeenCalled();

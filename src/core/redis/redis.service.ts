@@ -20,11 +20,11 @@ export class RedisService implements OnModuleInit, OnModuleDestroy {
     });
 
     this.client.on('error', (err: Error) => {
-      this.logger.error(`Redis connection error: ${err.message}`);
+      this.logger.error(`Lỗi kết nối Redis: ${err.message}`);
     });
 
     this.client.on('connect', () => {
-      this.logger.log('Redis connected successfully');
+      this.logger.log('Redis đã kết nối thành công');
     });
   }
 

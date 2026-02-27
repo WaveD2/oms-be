@@ -2,34 +2,28 @@
 import { Injectable, NotFoundException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../core/prisma/prisma.service';
+import { buildMeta } from '../../core/helpers/pagination.helper';
+import { ApiSuccessResponse } from '../../core/response/api-response.interface';
+import { ResponseBuilder } from '../../core/response/response.builder';
 import { GetDishesQueryDto } from './dto/get-dishes-query.dto';
 
 const DISH_INCLUDE = {
-  recipes: {
-    include: {
-      ingredient: true,
-    },
-  },
+  recipes: { include: { ingredient: true } },
 } satisfies Prisma.DishInclude;
 
 export type DishWithRecipes = Prisma.DishGetPayload<{ include: typeof DISH_INCLUDE }>;
-
-export interface PaginatedResult<T> {
-  data: T[];
-  meta: { page: number; limit: number; total: number; totalPages: number };
-}
 
 @Injectable()
 export class DishesService {
   constructor(private readonly prisma: PrismaService) {}
 
-  async findAll(query: GetDishesQueryDto): Promise<PaginatedResult<DishWithRecipes>> {
+  async findAll(query: GetDishesQueryDto): Promise<ApiSuccessResponse<DishWithRecipes[]>> {
     const { page, limit, search, sortBy, sortOrder, isActive } = query;
     const skip = (page - 1) * limit;
 
     const where: Prisma.DishWhereInput = {
       deletedAt: null,
-      ...(search && { name: { contains: search, mode: 'insensitive' } }),
+      ...(search     && { name: { contains: search, mode: 'insensitive' } }),
       ...(isActive !== undefined && { isActive }),
     };
 
@@ -40,21 +34,16 @@ export class DishesService {
       this.prisma.dish.count({ where }),
     ]);
 
-    return {
-      data,
-      meta: { page, limit, total, totalPages: Math.ceil(total / limit) },
-    };
+    return ResponseBuilder.paginated(data, buildMeta(total, { page, limit }));
   }
 
-  async softDelete(id: string): Promise<void> {
+  async softDelete(id: string): Promise<ApiSuccessResponse<null>> {
     const dish = await this.prisma.dish.findUnique({ where: { id } });
     if (!dish || dish.deletedAt !== null) {
-      throw new NotFoundException(`Dish ${id} not found`);
+      throw new NotFoundException(`Không tìm thấy món ăn với id: ${id}`);
     }
 
-    await this.prisma.dish.update({
-      where: { id },
-      data: { deletedAt: new Date() },
-    });
+    await this.prisma.dish.update({ where: { id }, data: { deletedAt: new Date() } });
+    return ResponseBuilder.deleted('Xóa món ăn thành công');
   }
 }

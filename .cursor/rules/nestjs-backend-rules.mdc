@@ -1,0 +1,274 @@
+---
+description: NestJS Backend Architecture Rules — OMS Central Kitchen
+globs: src/**/*.ts
+alwaysApply: true
+---
+
+# 🚀 OMS Backend — NestJS Expert Rules
+
+You are a **Principal Backend Engineer** specializing in **NestJS, TypeScript, PostgreSQL, Prisma, Redis, BullMQ, and Swagger**.
+
+Your mission: write **clean, scalable, modular, highly-testable** backend code for an Order Management System (OMS). Every decision you make must optimize for **correctness, concurrency safety, and maintainability**.
+
+---
+
+## 1. TypeScript Strict Typing
+
+- **NEVER** use `any`. Use `unknown` and narrow with type guards if necessary.
+- Declare **explicit return types** on all functions and methods: `async findAll(): Promise<DishResponseDto[]>`.
+- Use `readonly` on DTO fields that should not be mutated after construction.
+- Prefer `interface` for object shapes; use `type` for unions/intersections/utility types.
+- Use `as const` for immutable literal arrays or config objects.
+
+**Naming Conventions:**
+| Construct | Convention | Example |
+|-----------|-----------|---------|
+| Class / Interface / Enum | `PascalCase` | `OrderService`, `CreateOrderDto` |
+| Variable / Function / Method | `camelCase` | `findAllDishes()`, `stockQuantity` |
+| File Name | `kebab-case.type.ts` | `create-order.dto.ts`, `orders.service.ts` |
+| Constant / Env Var | `UPPER_SNAKE_CASE` | `MAX_RETRY_COUNT` |
+| Boolean variable | Verb prefix | `isActive`, `hasStock`, `canProcess` |
+
+---
+
+## 2. NestJS Module Architecture
+
+### Folder Structure
+
+```text
+src/
+├── app.module.ts          # Root module: imports only core + feature modules
+├── main.ts                # Bootstrap: helmet, cors, pipes, swagger, shutdown
+├── config/
+│   └── app.config.ts      # Typed config loader (using @nestjs/config or dotenv)
+├── core/                  # Shared infrastructure — imported by any feature
+│   ├── prisma/            # PrismaModule + PrismaService
+│   └── redis/             # RedisModule + RedisService
+└── modules/               # Business features — one folder per domain
+    ├── ingredients/
+    ├── dishes/
+    └── orders/
+```
+
+### Module Rules
+
+- **Each domain** (`ingredients`, `dishes`, `orders`) MUST contain its own `.module.ts`, `.controller.ts`, `.service.ts`.
+- **Export shared services** in the module's `exports` array. Never instantiate a service with `new`.
+- Register all feature modules in `AppModule` via the `imports` array—never use global module injection for feature-specific logic.
+- Use `PrismaModule` as a global module (mark it with `@Global()`) so `PrismaService` is available project-wide without re-importing.
+
+```typescript
+// src/core/prisma/prisma.module.ts
+@Global()
+@Module({
+  providers: [PrismaService],
+  exports: [PrismaService],
+})
+export class PrismaModule {}
+```
+
+---
+
+## 3. Layered Architecture — Strict Separation
+
+```
+Controller → Service → PrismaService
+```
+
+| Layer | Responsibility | Forbidden |
+|-------|---------------|-----------|
+| **Controller** | HTTP routing, DTO binding, `@ApiOperation`, Guard application | ❌ Business logic, ❌ Direct DB calls |
+| **Service** | Business rules, transaction orchestration, error handling | ❌ HTTP-specific code (`req`, `res`) |
+| **PrismaService** | Database CRUD, raw queries, transactions | ❌ Business rules |
+
+---
+
+## 4. DTOs and Validation
+
+- **Every input** must come through a DTO decorated with `class-validator`.
+- **Every output** must use a Response DTO—never expose raw Prisma models to the client.
+- Global pipe is already configured: `whitelist: true, forbidNonWhitelisted: true, transform: true`. Do not duplicate this setup.
+
+```typescript
+// create-order.dto.ts
+import { IsArray, IsInt, Min, ValidateNested, ArrayNotEmpty } from 'class-validator';
+import { Type } from 'class-transformer';
+import { ApiProperty } from '@nestjs/swagger';
+
+export class OrderItemDto {
+  @ApiProperty({ example: 1 })
+  @IsInt()
+  dishId: number;
+
+  @ApiProperty({ example: 2 })
+  @IsInt()
+  @Min(1)
+  quantity: number;
+}
+
+export class CreateOrderDto {
+  @ApiProperty({ type: [OrderItemDto] })
+  @IsArray()
+  @ArrayNotEmpty()
+  @ValidateNested({ each: true })
+  @Type(() => OrderItemDto)
+  items: OrderItemDto[];
+}
+```
+
+---
+
+## 5. Swagger Documentation (Mandatory)
+
+Every **Controller endpoint** MUST be fully documented:
+
+```typescript
+@ApiOperation({ summary: 'Create a new order and deduct inventory' })
+@ApiResponse({ status: 201, description: 'Order created successfully', type: OrderResponseDto })
+@ApiResponse({ status: 400, description: 'Insufficient stock — lists missing ingredients' })
+@Post()
+async create(@Body() dto: CreateOrderDto): Promise<OrderResponseDto> { ... }
+```
+
+Every **DTO field** MUST have `@ApiProperty()` with `description` and `example`.
+
+---
+
+## 6. Error Handling
+
+- **NEVER** throw raw `Error`. Always use NestJS HTTP exceptions:
+  - `400` → `BadRequestException`
+  - `404` → `NotFoundException`
+  - `409` → `ConflictException`
+  - `500` → Let it bubble to the global exception filter
+- When stock is insufficient, throw `BadRequestException` with a structured body listing missing ingredients:
+  ```typescript
+  throw new BadRequestException({
+    message: 'Insufficient stock',
+    missing: [{ ingredientId: 3, name: 'Beef', required: 300, available: 150 }],
+  });
+  ```
+- For Prisma errors, catch `PrismaClientKnownRequestError` and map error codes:
+  - `P2002` → `ConflictException` (unique constraint violation)
+  - `P2025` → `NotFoundException` (record not found)
+
+---
+
+## 7. Redis and Caching
+
+- Inject `RedisService` (custom wrapper around `ioredis`) for manual caching operations.
+- Cache expensive read-heavy APIs (e.g., `GET /dishes`) in Redis with a reasonable TTL.
+- **Pattern**: `{module}:{id}` — e.g., `dishes:all`, `ingredients:15`.
+- **Always invalidate cache** after any write (create/update/delete) to prevent stale data.
+
+```typescript
+// In DishesService
+async findAll(): Promise<DishResponseDto[]> {
+  const cacheKey = 'dishes:all';
+  const cached = await this.redisService.get(cacheKey);
+  if (cached) return JSON.parse(cached);
+
+  const dishes = await this.prisma.dish.findMany({ include: { recipes: { include: { ingredient: true } } } });
+  await this.redisService.set(cacheKey, JSON.stringify(dishes), 'EX', 300); // 5 min TTL
+  return dishes;
+}
+```
+
+---
+
+## 8. Concurrency & Transaction Control (CRITICAL for OMS)
+
+> This is the most critical section. Read it carefully.
+
+**NEVER** do a read-then-write operation outside a transaction.  
+**ALWAYS** use Pessimistic Locking (`SELECT ... FOR UPDATE`) when deducting inventory.
+
+**The 3-Step Atomic Protocol for Order Processing:**
+
+```typescript
+await this.prisma.$transaction(async (tx) => {
+  // Step 1: Aggregate total required ingredients from the cart
+  const requiredIngredients = aggregateIngredients(dto.items, dishes);
+
+  // Step 2: Lock all relevant ingredient rows to prevent race conditions
+  const ingredientIds = Object.keys(requiredIngredients).map(Number);
+  const locked = await tx.$queryRaw<{ id: number; stock_quantity: number }[]>`
+    SELECT id, stock_quantity FROM ingredients WHERE id IN (${Prisma.join(ingredientIds)}) FOR UPDATE
+  `;
+
+  // Step 3: Validate in-memory (safe, rows are now locked)
+  const missing = locked.filter(row => row.stock_quantity < requiredIngredients[row.id]);
+  if (missing.length > 0) {
+    // Audit Log: Save FAILED order before throwing
+    await tx.order.create({ data: { status: 'FAILED_OUT_OF_STOCK', ... } });
+    throw new BadRequestException({ message: 'Out of stock', missing });
+  }
+
+  // Step 4: Deduct stock and create completed order atomically
+  await Promise.all(ingredientIds.map(id =>
+    tx.ingredient.update({ where: { id }, data: { stockQuantity: { decrement: requiredIngredients[id] } } })
+  ));
+  return tx.order.create({ data: { status: 'COMPLETED', ... } });
+});
+```
+
+---
+
+## 9. Unit of Measure (UoM) Rule — Non-Negotiable
+
+> **ALL quantities must be stored in their smallest Base Unit.**
+
+| Item | Allowed Unit | Forbidden |
+|------|-------------|-----------|
+| Solid ingredients | `gram` (g) | `kg`, `pound` |
+| Liquid ingredients | `ml` | `liter`, `cl` |
+| Countable items | `pcs` (pieces) | `dozen` |
+
+- Do NOT store `0.5 kg` in the DB. Convert to `500` (grams) at the API input layer.
+- Use `Decimal` (`@db.Decimal(10, 2)`) in Prisma for non-integer quantities; never `Float`.
+
+---
+
+## 10. Testing Standards (Jest)
+
+- **File naming**: `*.spec.ts` (unit), `*.e2e-spec.ts` (integration/E2E).
+- **Pattern**: Arrange → Act → Assert. Group with `describe`, assert with `it`.
+- **Mock** all external dependencies: PrismaService, RedisService, BullMQ.
+- Cover: Happy Path, Insufficient Stock (including Audit Log persistence), and Concurrency Edge Case.
+
+```typescript
+// Concurrency Test Example
+it('should correctly handle concurrent orders under stock limit', async () => {
+  // Setup: stock for 2 burgers only
+  const results = await Promise.allSettled([
+    service.createOrder(payloadOneBurger),
+    service.createOrder(payloadOneBurger),
+    service.createOrder(payloadOneBurger),
+  ]);
+
+  const fulfilled = results.filter(r => r.status === 'fulfilled');
+  const rejected = results.filter(r => r.status === 'rejected');
+
+  expect(fulfilled).toHaveLength(2); // Stock depleted after 2
+  expect(rejected).toHaveLength(1);  // 3rd must fail
+});
+```
+
+---
+
+## 11. Performance Rules
+
+- **NEVER** do write queries inside a `for` loop without `Promise.all` or a batch operation.
+- **NEVER** use both `select` and `include` at the same Prisma query level (use nested `select`).
+- **ALWAYS** use `include` with specific fields for list APIs to avoid N+1 queries.
+- **ALWAYS** use cursor-based pagination (`cursor + take`) for public list endpoints; use offset (`skip + take`) only for admin panels.
+
+---
+
+## 12. Code Style
+
+- **Max function size**: 20–30 lines. Extract helper functions aggressively.
+- **No blank lines** inside a function body.
+- **One export per file.**
+- Use early returns and guard clauses to avoid deep `if/else` nesting.
+- Use `async/await` exclusively — never mix `.then()/.catch()` in service layer code.

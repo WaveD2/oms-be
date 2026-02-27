@@ -1,0 +1,122 @@
+// prisma/schema.prisma
+
+generator client {
+  provider      = "prisma-client-js"
+  binaryTargets = ["native", "linux-musl-openssl-3.0.x"]
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// ─── Enums ────────────────────────────────────────────────────────────────────
+
+enum OrderStatus {
+  PENDING
+  COMPLETED
+  FAILED_OUT_OF_STOCK
+}
+
+// ─── Master Data ──────────────────────────────────────────────────────────────
+
+/// Nguyên liệu kho. Mọi định lượng lưu theo Base Unit (g, ml, pcs).
+/// TUYỆT ĐỐI không dùng Float — dùng Decimal(10,2) để tránh sai số thập phân.
+model Ingredient {
+  id            String    @id @default(uuid())
+  name          String
+  /// Base unit label: 'g' | 'ml' | 'pcs'. NEVER 'kg' or 'liter'.
+  unit          String
+  /// Stored in base unit. DECIMAL — NOT Float.
+  stockQuantity Decimal   @map("stock_quantity") @db.Decimal(10, 2)
+  deletedAt     DateTime? @map("deleted_at")
+  createdAt     DateTime  @default(now()) @map("created_at")
+  updatedAt     DateTime  @updatedAt @map("updated_at")
+
+  recipes       Recipe[]
+
+  @@index([deletedAt])
+  @@map("ingredients")
+}
+
+/// Món ăn bán cho khách. Soft-delete qua deletedAt.
+model Dish {
+  id        String    @id @default(uuid())
+  name      String
+  /// Giá bán. DECIMAL — NOT Float.
+  price     Decimal   @db.Decimal(10, 2)
+  isActive  Boolean   @default(true) @map("is_active")
+  deletedAt DateTime? @map("deleted_at")
+  createdAt DateTime  @default(now()) @map("created_at")
+  updatedAt DateTime  @updatedAt @map("updated_at")
+
+  recipes    Recipe[]
+  orderItems OrderItem[]
+
+  @@index([deletedAt])
+  @@map("dishes")
+}
+
+/// Bảng Pivot: Công thức của từng Dish. quantity_required theo Base Unit — DECIMAL.
+model Recipe {
+  id               String  @id @default(uuid())
+  dishId           String  @map("dish_id")
+  ingredientId     String  @map("ingredient_id")
+  /// Định lượng yêu cầu theo Base Unit. DECIMAL — NOT Float.
+  quantityRequired Decimal @map("quantity_required") @db.Decimal(10, 2)
+  createdAt        DateTime @default(now()) @map("created_at")
+  updatedAt        DateTime @updatedAt @map("updated_at")
+
+  dish       Dish       @relation(fields: [dishId], references: [id])
+  ingredient Ingredient @relation(fields: [ingredientId], references: [id])
+
+  @@index([dishId])
+  @@index([ingredientId])
+  @@map("recipes")
+}
+
+// ─── Order Processing ─────────────────────────────────────────────────────────
+
+/// Đơn hàng. status dùng Enum — không dùng String thô.
+model Order {
+  id         String      @id @default(uuid())
+  status     OrderStatus @default(PENDING)
+  /// Tổng giá trị đơn hàng. DECIMAL — NOT Float.
+  totalPrice Decimal     @map("total_price") @db.Decimal(10, 2)
+  createdAt  DateTime    @default(now()) @map("created_at")
+  updatedAt  DateTime    @updatedAt @map("updated_at")
+
+  orderItems OrderItem[]
+
+  @@index([status, createdAt])
+  @@map("orders")
+}
+
+/// Chi tiết đơn hàng. Lưu lại dish tại thời điểm đặt hàng.
+model OrderItem {
+  id        String   @id @default(uuid())
+  orderId   String   @map("order_id")
+  dishId    String   @map("dish_id")
+  quantity  Int
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  order Order @relation(fields: [orderId], references: [id])
+  dish  Dish  @relation(fields: [dishId], references: [id])
+
+  @@index([orderId])
+  @@index([dishId])
+  @@map("order_items")
+}
+
+// ─── Idempotency ──────────────────────────────────────────────────────────────
+
+/// Lưu kết quả của các request có Idempotency-Key để chặn double-submit.
+/// TTL 24h được xử lý ở application layer (không phải DB constraint).
+model IdempotencyKey {
+  /// UUID v4 do client sinh, dùng làm PK trực tiếp.
+  key       String   @id
+  response  Json
+  createdAt DateTime @default(now()) @map("created_at")
+
+  @@map("idempotency_keys")
+}

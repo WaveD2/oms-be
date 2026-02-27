@@ -1,0 +1,174 @@
+---
+description: Docker Infrastructure & Deployment Rules — OMS Central Kitchen
+globs: Dockerfile, docker-compose*.yml, .env*, config/**
+alwaysApply: true
+---
+
+# 🐳 Infrastructure & Docker Rules
+
+You are a **Principal DevOps Engineer**. These rules govern all infrastructure files for the OMS project. Every Docker or Compose file you touch must pass this ruleset.
+
+---
+
+## 1. Absolute Forbidden List (Production Safety)
+
+| ❌ NEVER | Reason |
+|---------|--------|
+| Use `:latest` tags on any image | Silently breaks when upstream changes. Pin to minor versions: `postgres:16-alpine`, `redis:7-alpine`, `node:20-alpine` |
+| Run Node.js as `root` in Docker | Security vulnerability. MUST add `USER node` in production stage |
+| Expose DB/Redis ports to host in production | Never `5432:5432` or `6379:6379`. Only expose the API port and Grafana |
+| Hardcode credentials in `docker-compose.yml` | Use `${ENV_VAR}` syntax and inject from environment. Never commit passwords |
+| Ignore Graceful Shutdown | SIGTERM signal must be handled: flush BullMQ jobs, disconnect Prisma, then exit |
+| Use `depends_on` without health conditions | `depends_on` alone doesn't wait for readiness. MUST use `condition: service_healthy` |
+
+---
+
+## 2. Dockerfile — Multi-Stage Build (Required)
+
+```dockerfile
+# Stage 1: Builder
+FROM node:20-alpine AS builder
+RUN apk add --no-cache openssl
+WORKDIR /app
+COPY package*.json ./
+COPY prisma ./prisma/
+RUN npm ci
+RUN npx prisma generate
+COPY . .
+RUN npm run build
+
+# Stage 2: Production Runtime
+FROM node:20-alpine AS production
+RUN apk add --no-cache openssl
+WORKDIR /app
+ENV NODE_ENV=production
+COPY package*.json ./
+RUN npm ci --only=production && npm cache clean --force
+COPY --from=builder /app/dist ./dist
+COPY --from=builder /app/node_modules/.prisma ./node_modules/.prisma
+COPY --from=builder /app/prisma ./prisma
+USER node            # ← MANDATORY: Non-root user
+EXPOSE 3000
+CMD ["node", "dist/main.js"]
+```
+
+---
+
+## 3. Docker Compose — Required Patterns
+
+```yaml
+services:
+  postgres:
+    image: postgres:16-alpine   # ← Pinned version
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}   # ← From env, not hardcoded
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      interval: 10s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine       # ← Pinned version
+    command: redis-server --requirepass ${REDIS_PASSWORD}
+    healthcheck:
+      test: ["CMD", "redis-cli", "-a", "${REDIS_PASSWORD}", "ping"]
+      interval: 10s
+      retries: 5
+
+  api:
+    depends_on:
+      postgres:
+        condition: service_healthy    # ← Wait for actual readiness
+      redis:
+        condition: service_healthy
+    deploy:
+      resources:
+        limits:
+          cpus: '0.75'
+          memory: 1024M              # ← OOM prevention
+```
+
+---
+
+## 4. Service Architecture Overview
+
+```
+┌─────────────────────────────────────────────────────┐
+│  Docker Bridge Network: oms_network                 │
+│  ┌───────────┐    Prisma     ┌──────────────────┐   │
+│  │  NestJS   │──────────────▶│  PostgreSQL 16   │   │
+│  │ :3000     │               └──────────────────┘   │
+│  │           │    ioredis    ┌──────────────────┐   │
+│  │ (API +    │──────────────▶│  Redis 7         │   │
+│  │  BullMQ)  │               └──────────────────┘   │
+│  │           │    scrape     ┌──────────────────┐   │
+│  │ /metrics  │◀─────────────│  Prometheus       │   │
+│  └───────────┘               └──────────────────┘   │
+│                                       │              │
+│                               ┌───────▼──────────┐   │
+│                               │  Grafana :3001   │   │
+│                               └──────────────────┘   │
+└─────────────────────────────────────────────────────┘
+```
+
+---
+
+## 5. Environment Configuration
+
+### `.env` (Development)
+```env
+# App
+PORT=3000
+NODE_ENV=development
+
+# PostgreSQL — connect via exposed mapped port when running locally
+DATABASE_URL="postgresql://admin:06042002@localhost:5433/oms_db"
+
+# Redis — connect via exposed mapped port when running locally
+REDIS_HOST=localhost
+REDIS_PORT=6378
+REDIS_PASSWORD=06042002
+REDIS_URL="redis://:06042002@localhost:6378"
+```
+
+### `.env.production` (Injected by CI/CD — never committed)
+Use Docker secrets or a secret manager (Vault, AWS Secrets Manager) to inject at runtime.
+
+---
+
+## 6. Observability Configuration
+
+### Prometheus (`config/prometheus.yml`)
+```yaml
+global:
+  scrape_interval: 10s
+scrape_configs:
+  - job_name: 'oms_api'
+    metrics_path: '/metrics'
+    static_configs:
+      - targets: ['api:3000']
+```
+
+### NestJS Metrics Setup
+```typescript
+// In AppModule
+PrometheusModule.register({ path: '/metrics', defaultMetrics: { enabled: true } })
+```
+
+Verify at: `http://localhost:3000/metrics` — must return Prometheus text format.
+
+---
+
+## 7. Graceful Shutdown in NestJS (Required)
+
+```typescript
+// main.ts
+app.enableShutdownHooks(); // NestJS listens for SIGTERM/SIGINT
+
+// PrismaService
+async onModuleDestroy(): Promise<void> {
+  await this.$disconnect();  // Returns pending DB connections cleanly
+}
+```
+
+BullMQ workers should be registered as NestJS `OnApplicationShutdown` to drain active jobs before exit.

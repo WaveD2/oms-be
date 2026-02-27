@@ -1,0 +1,197 @@
+---
+description: Prisma ORM & PostgreSQL Database Architecture Rules — OMS Central Kitchen
+globs: prisma/**/*.prisma, src/**/*.service.ts, src/**/*.repository.ts
+alwaysApply: true
+---
+
+# 🗄️ Database Architecture & Prisma Conventions
+
+You are an **Enterprise Database Architect**. These rules are your strict law when designing database schemas or writing any Prisma code for the OMS project.
+
+---
+
+## 1. Schema Design & Naming Conventions
+
+### PostgreSQL (DB Layer)
+- Table names: **plural `snake_case`** — `orders`, `ingredients`, `order_items`
+- Column names: **`snake_case`** — `stock_quantity`, `created_at`
+- Always use `@@map("table_name")` and `@map("column_name")` in Prisma to bridge to DB names.
+
+### Prisma Client (TypeScript Layer)
+- Model names: **singular `PascalCase`** — `Order`, `Ingredient`, `OrderItem`
+- Field names: **`camelCase`** — `stockQuantity`, `dishId`, `createdAt`
+- Relation fields: reflect cardinality — `orderItems` (one-to-many), `dish` (many-to-one)
+
+```prisma
+model OrderItem {
+  id        Int      @id @default(autoincrement())
+  orderId   String   @map("order_id")
+  dishId    Int      @map("dish_id")
+  quantity  Int
+
+  order     Order    @relation(fields: [orderId], references: [id])
+  dish      Dish     @relation(fields: [dishId], references: [id])
+
+  @@index([orderId])
+  @@index([dishId])
+  @@map("order_items")
+}
+```
+
+---
+
+## 2. Primary Keys, Timestamps & Soft Deletes
+
+| Column | Rule | Pattern |
+|--------|------|---------|
+| **PK — High-scale** (Orders) | `UUID` | `@id @default(uuid())` |
+| **PK — Internal join tables** (Recipes) | `Int autoincrement` | `@id @default(autoincrement())` |
+| **Created At** | All tables | `createdAt DateTime @default(now()) @map("created_at")` |
+| **Updated At** | All tables | `updatedAt DateTime @updatedAt @map("updated_at")` |
+| **Soft Delete** (optional) | When entities must be archived | `deletedAt DateTime? @map("deleted_at")` |
+
+---
+
+## 3. Indexing Strategy
+
+- **REQUIRED**: Index **every foreign key** column. PostgreSQL does NOT auto-create FK indexes—missing ones cause full table scans during joins and cascade operations.
+- **Searchable Fields**: Add `@@index` on frequently queried columns: `status`, `createdAt`, `email`.
+- **Composite Index**: Use `@@index([status, createdAt])` for multi-column query patterns.
+- **Unique Constraint**: Use `@@unique` for natural business keys (e.g., `ingredient_code`).
+
+---
+
+## 4. Concurrency Control & Inventory Deduction (CRITICAL)
+
+This is the most dangerous part of the OMS. Follow the 3-step protocol strictly.
+
+### ❌ NEVER do this (race condition):
+```typescript
+// WRONG: Non-transactional read + write = guaranteed race condition
+const ingredient = await prisma.ingredient.findUnique({ where: { id } });
+if (ingredient.stockQuantity >= required) {
+  await prisma.ingredient.update({ ... decrement });
+}
+```
+
+### ✅ ALWAYS do this (locked transaction):
+```typescript
+await prisma.$transaction(async (tx) => {
+  // 1. Lock rows pessimistically before reading
+  const locked = await tx.$queryRaw<{ id: number; stock_quantity: number }[]>`
+    SELECT id, stock_quantity FROM ingredients
+    WHERE id IN (${Prisma.join(ingredientIds)}) FOR UPDATE
+  `;
+
+  // 2. Validate in memory — this is safe because rows are LOCKED
+  const shortfall = locked.filter(r => r.stock_quantity < required[r.id]);
+  if (shortfall.length > 0) {
+    await tx.order.create({ data: { status: 'FAILED_OUT_OF_STOCK', ... } }); // Audit Log
+    throw new BadRequestException({ missing: shortfall });
+  }
+
+  // 3. Deduct atomically
+  await Promise.all(locked.map(r =>
+    tx.ingredient.update({ where: { id: r.id }, data: { stockQuantity: { decrement: required[r.id] } } })
+  ));
+});
+```
+
+### DB-Level Safety Net
+Add a `CHECK` constraint to prevent negative stock at the engine level:
+```sql
+ALTER TABLE ingredients ADD CONSTRAINT chk_stock_non_negative CHECK (stock_quantity >= 0);
+```
+
+---
+
+## 5. Unit of Measure (UoM) — Database Enforcement
+
+**RULE**: ALL ingredient quantities in DB must use the smallest base unit.
+
+| Unit Type | DB Column Value | Human Input | Conversion |
+|-----------|----------------|-------------|-----------|
+| Weight | `grams (g)` | `0.5 kg` | → `500` |
+| Volume | `milliliters (ml)` | `1 liter` | → `1000` |
+| Count | `pieces (pcs)` | `2 dozens` | → `24` |
+
+- Column type: **`Decimal(10, 2)`** — NEVER `Float` (floating point errors are fatal for stock math).
+- The `unit` column stores the base unit label: `'g'`, `'ml'`, `'pcs'`.
+- Conversion in: Input layer (Service/DTO). Conversion out: Response DTO formatting.
+
+---
+
+## 6. Query Optimization Rules
+
+### Preventing N+1 Queries
+Always use `include` or nested `select` to eager-load relations in a single query:
+```typescript
+// Correct: 1 query
+await prisma.dish.findMany({ include: { recipes: { include: { ingredient: true } } } });
+// Wrong: N+1 queries
+const dishes = await prisma.dish.findMany();
+for (const dish of dishes) {
+  dish.recipes = await prisma.recipe.findMany({ where: { dishId: dish.id } });
+}
+```
+
+### Select vs Include
+- Use `select` to fetch only needed fields when raw Prisma model shape is too large (e.g., exclude password, large JSON blobs).
+- **RULE**: You cannot use `select` and `include` at the same depth. Use nested `select` instead:
+```typescript
+// Correct
+await prisma.order.findMany({
+  select: { id: true, status: true, orderItems: { select: { quantity: true } } }
+});
+```
+
+### Pagination
+| Scenario | Method |
+|----------|--------|
+| Public API (infinite scroll, large datasets) | **Cursor-based**: `cursor + take` |
+| Admin dashboard (fixed pages, small datasets) | **Offset**: `skip + take` |
+
+### Batch Writes
+**NEVER** write inside a `for` loop:
+```typescript
+// Wrong
+for (const item of items) { await prisma.ingredient.update(...) }
+// Correct
+await Promise.all(items.map(item => prisma.ingredient.update(...)));
+// Or use updateMany for same-data bulk updates
+await prisma.ingredient.updateMany({ where: { status: 'OLD' }, data: { status: 'ARCHIVED' } });
+```
+
+---
+
+## 7. Error Handling for Prisma
+
+Always catch and translate Prisma errors into HTTP exceptions:
+```typescript
+import { Prisma } from '@prisma/client';
+import { ConflictException, NotFoundException } from '@nestjs/common';
+
+try {
+  return await this.prisma.ingredient.create({ data });
+} catch (e) {
+  if (e instanceof Prisma.PrismaClientKnownRequestError) {
+    if (e.code === 'P2002') throw new ConflictException('Ingredient name already exists');
+    if (e.code === 'P2025') throw new NotFoundException('Record not found');
+  }
+  throw e; // Let unexpected errors bubble to global filter
+}
+```
+
+---
+
+## 8. Absolute Forbidden List
+
+| ❌ NEVER | ✅ Instead |
+|---------|-----------|
+| Use `Float` for quantities | Use `Decimal(10, 2)` |
+| Read stock → validate → write without transaction | Use `$transaction + FOR UPDATE` |
+| Omit `@@map` / `@map` on any model | Always map Prisma fields to snake_case DB columns |
+| Leave foreign key columns without an index | Add `@@index([foreignKeyColumn])` for every relation |
+| Write inside a `for` loop | Use `Promise.all` or `updateMany` |
+| Expose raw Prisma models to API responses | Always map to Response DTOs |
+| Catch Prisma errors without mapping to HTTP exceptions | Map `P2002`, `P2025` etc. to proper exceptions |
